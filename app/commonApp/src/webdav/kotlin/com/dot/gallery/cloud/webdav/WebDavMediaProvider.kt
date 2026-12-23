@@ -48,6 +48,7 @@ import com.dot.gallery.cloud.webdav.data.api.WebDavResource
 import com.dot.gallery.cloud.webdav.data.api.buildWebDavOkHttp
 import com.dot.gallery.core.Resource
 import com.dot.gallery.domain.model.Media
+import com.dot.gallery.domain.model.definedTimestamp
 import com.dot.gallery.domain.util.getUri
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -682,7 +683,12 @@ open class WebDavMediaProvider(
                     // Servers reject a PUT into a missing collection (often 403/409), so
                     // create the target folder chain before uploading.
                     client.ensureParentCollections(remotePath)
-                    client.upload(remotePath, tempFile, mimeType)
+                    client.upload(
+                        remotePath,
+                        tempFile,
+                        mimeType,
+                        modifiedAtSeconds = localMedia.definedTimestamp
+                    )
                     val entity = CloudMediaEntity(
                         remoteId = remotePath,
                         providerType = dialect.providerType,
@@ -774,7 +780,13 @@ open class WebDavMediaProvider(
             input.use { source -> tempFile.outputStream().use { source.copyTo(it) } }
             client.ensureParentCollections(remotePath)
             try {
-                client.upload(remotePath, tempFile, media.mimeType, overwrite = false)
+                client.upload(
+                    remotePath,
+                    tempFile,
+                    media.mimeType,
+                    overwrite = false,
+                    modifiedAtSeconds = media.definedTimestamp
+                )
             } catch (e: Exception) {
                 val verified = checksum != null && runCatching {
                     client.sha1(remotePath).equals(checksum, ignoreCase = true)
