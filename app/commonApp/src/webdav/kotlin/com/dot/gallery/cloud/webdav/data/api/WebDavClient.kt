@@ -167,17 +167,26 @@ class WebDavClient(
         }
     }
 
+    /**
+     * PUTs [file] to [remotePath]. [modifiedAtSeconds] (Unix seconds) is sent as `X-OC-MTime`
+     * so ownCloud/Nextcloud keep the media date instead of stamping the upload time; servers
+     * that don't know the header ignore it.
+     */
     fun upload(
         remotePath: String,
         file: File,
         contentType: String = "application/octet-stream",
-        overwrite: Boolean = true
+        overwrite: Boolean = true,
+        modifiedAtSeconds: Long? = null
     ) {
         val request = Request.Builder()
             .url(buildUrl(remotePath))
             .put(file.asRequestBody(contentType.toMediaType()))
             .header("Authorization", credentials)
-            .apply { if (!overwrite) header("If-None-Match", "*") }
+            .apply {
+                if (!overwrite) header("If-None-Match", "*")
+                modifiedAtSeconds?.takeIf { it > 0L }?.let { header("X-OC-MTime", it.toString()) }
+            }
             .build()
         okHttpClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw WebDavException("Upload", response.code, response.message)
