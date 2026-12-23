@@ -150,12 +150,9 @@ class CloudUploadWorker @Inject constructor(
 
             // Current network/charging state used to honour the per-account Backup Options:
             // "Use cellular data for photos/videos" and "Require charging".
-            val isMetered = runCatching {
-                (applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE)
-                        as? ConnectivityManager)?.isActiveNetworkMetered ?: false
-            }.getOrDefault(false)
-            val isCharging = (applicationContext.getSystemService(Context.BATTERY_SERVICE)
-                    as? BatteryManager)?.isCharging ?: false
+            // They are read again before every upload because a long run can outlive both.
+            val isMetered = isNetworkMetered()
+            val isCharging = isDeviceCharging()
 
             // Build the upload queue per account: each account uploads ONLY the
             // local albums that have been enabled for that account.
@@ -328,6 +325,7 @@ class CloudUploadWorker @Inject constructor(
                 }
             }
 
+            val configsById = activeConfigs.associateBy { it.id }
             val totalItems = tasks.size
             var completedItems = 0
             var failedItems = 0
@@ -365,6 +363,19 @@ class CloudUploadWorker @Inject constructor(
                                 maxConcurrency = providerTasks.first().provider.maxConcurrentUploads
                             ) { task ->
                                 if (env.isCancelled()) return@runWorkerPool
+                                val taskConfig = configsById[task.configId]
+                                if (taskConfig == null || !isBackupTransferAllowed(
+                                        config = taskConfig,
+                                        mimeType = task.media.mimeType,
+                                        isManual = isManual,
+                                        isMetered = isNetworkMetered(),
+                                        isCharging = isDeviceCharging()
+                                    )
+                                ) {
+                                    // Not a failure: the next run picks the item up again.
+                                    printDebug("CloudUploadWorker: [${task.accountLabel}] deferred ${task.media.label} (network/charging changed)")
+                                    return@runWorkerPool
+                                }
                                 val outcome = executeUpload(task, hashCache)
                                 progressMutex.withLock {
                                     if (outcome.alreadyPresent) {
@@ -436,7 +447,7 @@ class CloudUploadWorker @Inject constructor(
             // Gated local deletion: delete-local is a GLOBAL per-album setting, and an asset is
             // removed ONLY once it's confirmed present on EVERY cloud that album backs up to.
             // This runs after all uploads so partial fan-out never causes data loss.
-            runDeleteLocalPass()
+            runDeleteLocalPass(isManual)
 
             printDebug("CloudUploadWorker: Upload check complete")
             return if (failedItems == 0 && !unavailableAccounts) WorkerResult.Success()
@@ -462,12 +473,20 @@ class CloudUploadWorker @Inject constructor(
 
     /**
      * Removes local copies for albums opted into delete-local, but ONLY for assets confirmed
-     * present on EVERY cloud that album backs up to. If any destination provider is unavailable or
-     * its coverage check fails, the album is skipped entirely so a partially-backed-up asset is
-     * never deleted.
+     * present on EVERY cloud that album backs up to. An asset whose check fails is kept; if a
+     * destination provider is unavailable the album is skipped entirely, so a partially-backed-up
+     * asset is never deleted.
+     *
+     * Path-based providers verify by downloading the whole remote file, so the pass does not start
+     * unless the app may delete without user consent, and it follows the accounts' network and
+     * charging rules.
      */
-    private suspend fun runDeleteLocalPass() {
+    private suspend fun runDeleteLocalPass(isManual: Boolean) {
         try {
+            if (!repository.canDeleteMediaSilently) {
+                printWarn("worker.cloud-upload", "delete-local skipped: no permission to delete media in the background")
+                return
+            }
             val deleteAlbums = deleteLocalPrefDao.getEnabledAlbumIds().toSet()
             if (deleteAlbums.isEmpty()) return
             val allConfigs = configDao.getAll().first()
@@ -503,7 +522,17 @@ class CloudUploadWorker @Inject constructor(
                         } else {
                             mediaWithHashes.mapIndexed { index, (media, hash) ->
                                 val targetPath = pref?.let { UploadTargetResolver.resolve(config, it, media) }
-                                index.toString() to provider.verifyRemoteContent(media, targetPath, hash).getOrThrow()
+                                val verified = isBackupTransferAllowed(
+                                    config = config,
+                                    mimeType = media.mimeType,
+                                    isManual = isManual,
+                                    isMetered = isNetworkMetered(),
+                                    isCharging = isDeviceCharging()
+                                ) && provider.verifyRemoteContent(media, targetPath, hash).getOrElse { e ->
+                                    printDebug("CloudUploadWorker: delete-local check failed for ${media.label}: ${e.message}")
+                                    false
+                                }
+                                index.toString() to verified
                             }.toMap()
                         }
                     } catch (e: CancellationException) {
@@ -519,8 +548,11 @@ class CloudUploadWorker @Inject constructor(
                     if (onAllClouds) {
                         currentCoroutineContext().ensureActive()
                         try {
-                            applicationContext.contentResolver.delete(media.getUri(), null, null)
-                            printDebug("CloudUploadWorker: Deleted local ${media.label} (backed up to ${destinations.size} clouds)")
+                            if (repository.deleteMediaDirectly(listOf(media))) {
+                                printDebug("CloudUploadWorker: Deleted local ${media.label} (backed up to ${destinations.size} clouds)")
+                            } else {
+                                printWarn("worker.cloud-upload", "delete-local failed for ${media.label}")
+                            }
                         } catch (e: Exception) {
                             printDebug("CloudUploadWorker: delete-local failed for ${media.label}: ${e.message}")
                         }
@@ -675,6 +707,15 @@ class CloudUploadWorker @Inject constructor(
             printDebug("CloudUploadWorker: album-sync pass failed: ${e.message}")
         }
     }
+
+    private fun isNetworkMetered(): Boolean = runCatching {
+        (applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE)
+                as? ConnectivityManager)?.isActiveNetworkMetered ?: false
+    }.getOrDefault(false)
+
+    private fun isDeviceCharging(): Boolean =
+        (applicationContext.getSystemService(Context.BATTERY_SERVICE)
+                as? BatteryManager)?.isCharging ?: false
 
     // === Backup notifications ===
 
@@ -946,6 +987,19 @@ internal fun isActiveBackupWork(task: QueriedTask): Boolean =
         (task.state is TaskState.Enqueued &&
             (task.id == CloudUploadWorker.WORK_NAME_ONCE ||
                 task.id.startsWith("${CloudUploadWorker.WORK_NAME_ONCE}_")))
+
+/**
+ * Whether one item may be transferred right now. "Require charging" only limits background
+ * runs; the cellular rules apply to every run, matching how the upload queue is built.
+ */
+internal fun isBackupTransferAllowed(
+    config: CloudServerConfigEntity,
+    mimeType: String,
+    isManual: Boolean,
+    isMetered: Boolean,
+    isCharging: Boolean
+): Boolean = (isManual || !config.requireCharging || isCharging) &&
+    (!isMetered || CloudCellularPolicy.allowsUpload(config, mimeType))
 
 internal class BackupProgressThrottle(
     private val nowMs: () -> Long,
