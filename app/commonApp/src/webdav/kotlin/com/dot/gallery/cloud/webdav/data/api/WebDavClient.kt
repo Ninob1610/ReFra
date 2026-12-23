@@ -255,8 +255,19 @@ class WebDavClient(
 
     fun getAuthHeaders(): Map<String, String> = mapOf("Authorization" to credentials)
 
-    private fun buildUrl(remotePath: String): String =
-        "$webDavBaseUrl/${remotePath.trimStart('/')}"
+    /**
+     * Resolves a decoded [remotePath] against the files collection. Every segment is
+     * percent-encoded: concatenating the raw path would let `#` start a URL fragment (and
+     * `?` a query), so a request for `album/#1.jpg` would silently target `album/`.
+     */
+    private fun buildUrl(remotePath: String): String {
+        val path = remotePath.trimStart('/')
+        val base = webDavBaseUrl.toHttpUrlOrNull() ?: return "$webDavBaseUrl/$path"
+        return base.newBuilder()
+            .apply { path.split('/').forEach { addPathSegment(it) } }
+            .build()
+            .toString()
+    }
 
     private fun parsePropFindResponse(xml: String): List<WebDavResource> {
         if (xml.isBlank()) return emptyList()
